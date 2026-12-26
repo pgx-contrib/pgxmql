@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var _ pgx.QueryRewriter = &WhereClause{}
+var _ pgx.QueryRewriter = (*WhereClause)(nil)
 
 // WhereClause is a pgx.QueryRewriter that rewrites queries to include a filter.
 type WhereClause struct {
