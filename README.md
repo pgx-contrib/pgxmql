@@ -8,10 +8,12 @@
 [![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 [![hashicorp/mql](https://img.shields.io/badge/hashicorp%2Fmql-enabled-blueviolet)](https://github.com/hashicorp/mql)
 
-A [pgx](https://github.com/jackc/pgx) `QueryRewriter` adapter for
-[hashicorp/mql](https://github.com/hashicorp/mql) dynamic filtering. Write
-your SQL with a void placeholder and let `WhereClause` inject a safe,
-parameterised filter at query time.
+A [pgx](https://github.com/jackc/pgx) adapter for
+[hashicorp/mql](https://github.com/hashicorp/mql) dynamic filtering, layered on
+top of [pgxquery](https://github.com/pgx-contrib/pgxquery). Transpile MQL
+expressions into parameterized PostgreSQL `WHERE` fragments with `Where`, or
+splice them into SQL `/* AND query.where */` sentinels with `NewQueryRewriter`
+or `NewWhereClause`.
 
 ## Installation
 
@@ -21,8 +23,7 @@ go get github.com/pgx-contrib/pgxmql
 
 ## Usage
 
-Define your model with `db` struct tags to map fields to table columns. Use
-`$1::void IS NULL` as the filter placeholder in your SQL:
+### Transpiling to a SQL fragment
 
 ```go
 type User struct {
@@ -31,18 +32,35 @@ type User struct {
     Role string `db:"role"`
 }
 
-rows, err := pool.Query(ctx,
-    "SELECT * FROM users WHERE $1::void IS NULL",
-    &pgxmql.WhereClause{
-        Condition: "role = 'admin'",
-        Model:     User{},
-    },
+where, args, err := pgxmql.Where(
+    "role = 'admin'",
+    pgxmql.WithModel(User{}),
 )
 ```
 
-The placeholder is replaced by the parsed MQL condition before the query
-reaches PostgreSQL. When `Condition` is empty the placeholder becomes `TRUE`,
-returning all rows.
+### Rewriting a pgx query with `pgxquery` sentinels
+
+```go
+rw, err := pgxmql.NewQueryRewriter(
+    "role = 'admin'",
+    pgxmql.WithModel(User{}),
+)
+if err != nil {
+    return err
+}
+
+rows, err := pool.Query(ctx,
+    `SELECT id, name, role
+       FROM users
+      WHERE tenant_id = $1
+        /* AND query.where */`,
+    rw,
+    42,
+)
+```
+
+For fluent composition, use `NewWhereClause`, `In`, `And`, and `Or`. When the
+condition is empty, the `/* AND query.where */` sentinel is dropped cleanly.
 
 ## Development
 

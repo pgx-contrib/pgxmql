@@ -7,6 +7,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/onsi/ginkgo/v2 v2.38.0
 	github.com/onsi/gomega v1.46.0
+	github.com/pgx-contrib/pgxquery v0.0.0-20261225212309-5b39c9e2725e
 )
 
 require (
