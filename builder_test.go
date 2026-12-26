@@ -232,5 +232,29 @@ var _ = Describe("Builder", func() {
 			_ = original.And(pgxmql.Where[User]("company_json = 'ACME'"))
 			Expect(original.Condition).To(Equal("role = 'admin'"))
 		})
+
+		It("handles nil receiver in And and Or without panicking", func(ctx SpecContext) {
+			var nilClause *pgxmql.WhereClause
+			combined := nilClause.And(pgxmql.Where[User]("role = 'admin'"))
+			Expect(combined.Condition).To(Equal("role = 'admin'"))
+
+			querySQL, queryArgs, err := combined.RewriteQuery(ctx, nil, "SELECT * FROM users WHERE $1::void IS NULL", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(querySQL).To(ContainSubstring("role_db=$1"))
+			Expect(queryArgs).To(Equal([]any{"admin"}))
+
+			orCombined := nilClause.Or(pgxmql.Where[User]("role = 'root'"))
+			Expect(orCombined.Condition).To(Equal("role = 'root'"))
+		})
+
+		It("rejects unsafe column names in In via RewriteQuery", func(ctx SpecContext) {
+			clause := pgxmql.In[User]("role = 'x' or role", "admin")
+			_, _, err := clause.RewriteQuery(ctx, nil, "SELECT * FROM users WHERE $1::void IS NULL", nil)
+			Expect(err).To(MatchError(ContainSubstring("invalid column name")))
+
+			chained := pgxmql.Where[User]("role = 'root'").And(pgxmql.In[User]("bad col", "x"))
+			_, _, err = chained.RewriteQuery(ctx, nil, "SELECT * FROM users WHERE $1::void IS NULL", nil)
+			Expect(err).To(MatchError(ContainSubstring("invalid column name")))
+		})
 	})
 })
