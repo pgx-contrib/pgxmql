@@ -1,133 +1,305 @@
+// Package pgxmql converts HashiCorp MQL filter expressions into parameterized
+// PostgreSQL WHERE fragments and [pgx.QueryRewriter] adapters backed by
+// [github.com/pgx-contrib/pgxquery].
+//
+// Use [Where] to transpile an MQL expression into a SQL fragment and positional
+// arguments, [NewQueryRewriter] to obtain a [pgxquery.QueryRewriter], or
+// [NewWhereClause] / [In] to compose expressions with [WhereClause.And] and
+// [WhereClause.Or].
 package pgxmql
 
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/hashicorp/mql"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pgx-contrib/pgxquery"
 )
 
-var _ pgx.QueryRewriter = &WhereClause{}
+var _ pgx.QueryRewriter = (*WhereClause)(nil)
 
-// WhereClause is a pgx.QueryRewriter that rewrites queries to include a filter.
+// Where converts an MQL condition into a PostgreSQL boolean expression plus
+// bound positional arguments. An empty or whitespace-only condition returns
+// ("", nil, nil).
+//
+// Configure model reflection, explicit column mappings, and placeholder
+// numbering via [WithModel], [WithColumns], and [WithParamOffset].
+func Where(condition string, opts ...Option) (string, []any, error) {
+	cfg := newConfig(opts...)
+	if cfg.paramOffset < 1 {
+		return "", nil, fmt.Errorf("pgxmql: param offset must be at least 1, got %d", cfg.paramOffset)
+	}
+	if strings.TrimSpace(condition) == "" {
+		return "", nil, nil
+	}
+
+	model, mqlOpts, err := buildMQLModelAndOptions(cfg)
+	if err != nil {
+		return "", nil, err
+	}
+
+	clause, err := mql.Parse(condition, model, mqlOpts...)
+	if err != nil {
+		return "", nil, fmt.Errorf("pgxmql: %w", err)
+	}
+
+	sql := clause.Condition
+	if cfg.paramOffset > 1 {
+		sql = shiftPlaceholders(sql, cfg.paramOffset-1)
+	}
+	return sql, clause.Args, nil
+}
+
+// NewQueryRewriter transpiles condition via [Where] and wraps the resulting
+// fragment and arguments in a [pgxquery.QueryRewriter] that substitutes
+// `/* ... query.where ... */` sentinels in SQL.
+func NewQueryRewriter(condition string, opts ...Option) (*pgxquery.QueryRewriter, error) {
+	sql, args, err := Where(condition, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return pgxquery.New(pgxquery.WithWhere(sql, args...)), nil
+}
+
+// WhereClause is a composable [pgx.QueryRewriter] backed by [pgxquery] that
+// parses an MQL condition and substitutes `/* ... query.where ... */` sentinels
+// at query time.
 type WhereClause struct {
-	// Condition is the where clause condition
+	// Condition is the MQL filter expression.
 	Condition string
-	// Model is the database model
+	// Model is the database model (optional when configured via [WithModel] or [WithColumns]).
 	Model any
+
+	opts []Option
+	err  error
 }
 
-// RewriteQuery implements pgx.QueryRewriter.
-func (x *WhereClause) RewriteQuery(ctx context.Context, _ *pgx.Conn, query string, args []any) (string, []any, error) {
-	// prepare the query
-	query = x.replaceVoid(query)
-	// if we don't have a placeholder, we need to decrement the query parameters
-	if !strings.Contains(query, "$1") {
-		query = x.replaceArgs(query, -1)
+// NewWhereClause constructs a [WhereClause] with the given MQL condition and
+// options.
+func NewWhereClause(condition string, opts ...Option) *WhereClause {
+	return &WhereClause{
+		Condition: condition,
+		opts:      slices.Clone(opts),
+	}
+}
+
+// RewriteQuery implements [pgx.QueryRewriter] by transpiling the MQL condition
+// with [Where] and delegating SQL sentinel substitution to [pgxquery].
+func (x *WhereClause) RewriteQuery(ctx context.Context, conn *pgx.Conn, query string, args []any) (string, []any, error) {
+	if x == nil {
+		return query, args, nil
+	}
+	if x.err != nil {
+		return "", nil, x.err
 	}
 
-	if x.Condition != "" {
-		// parse the filter expression
-		clause, err := mql.Parse(x.Condition, x.Model, x.options()...)
-		if err != nil {
-			return "", nil, &pgconn.PgError{
-				Severity:      "ERROR",
-				Code:          "42601",
-				Where:         x.Condition,
-				Message:       err.Error(),
-				InternalQuery: query,
-			}
-		}
+	opts := make([]Option, 0, len(x.opts)+1)
+	if x.Model != nil {
+		opts = append(opts, WithModel(x.Model))
+	}
+	opts = append(opts, x.opts...)
 
-		if strings.Contains(query, "$1") {
-			clause.Condition = x.replaceArgs(clause.Condition, len(args))
-		}
-		// append the filter to the query
-		args = append(args, clause.Args...)
-		// inject the clause into the query
-		query = x.replaceCond(query, clause.Condition)
-	} else {
-		query = x.replaceCond(query, "TRUE")
+	rw, err := NewQueryRewriter(x.Condition, opts...)
+	if err != nil {
+		return "", nil, err
+	}
+	return rw.RewriteQuery(ctx, conn, query, args)
+}
+
+func buildMQLModelAndOptions(cfg *config) (any, []mql.Option, error) {
+	if cfg.model == nil && len(cfg.columns) == 0 {
+		return nil, nil, fmt.Errorf("pgxmql: model or columns must be provided")
 	}
 
-	// done!
-	return query, args, nil
-}
-
-func (x *WhereClause) replaceVoid(query string) string {
-	return strings.Replace(query, "$1::void IS NULL", "-- :condition", 1)
-}
-
-func (x *WhereClause) replaceCond(query string, condition string) string {
-	return strings.Replace(query, "-- :condition", condition, 1)
-}
-
-func (x *WhereClause) replaceArgs(query string, delta int) string {
-	// Regular expression to match $ followed by a number
-	re := regexp.MustCompile(`\$(\d+)`)
-
-	// Replace function to decrement the numbers
-	return re.ReplaceAllStringFunc(query, func(match string) string {
-		// Extract the number from the match
-		position, _ := strconv.Atoi(match[1:])
-		// next value
-		value := position + delta
-		// Decrement and return the new parameter
-		return fmt.Sprintf("$%d", value)
-	})
-}
-
-func (x *WhereClause) options() []mql.Option {
 	table := make(map[string]string)
-	model := make(map[string]string)
-	exclude := []string{}
+	colMap := make(map[string]string)
+	var exclude []string
 
 	key := func(name string) string {
 		return strings.ReplaceAll(strings.ToLower(name), "-", "")
 	}
 
-	// Get the type of the struct
-	t := reflect.TypeOf(x.Model)
-	// obtain the underlying type if it's a pointer
-	if t.Kind() == reflect.Ptr {
-		t = t.Elem()
-	}
-	// Ensure it's a struct
-	if t.Kind() == reflect.Struct {
-		// Iterate over struct fields
-		for i := range t.NumField() {
-			field := t.Field(i)
-			fname := key(field.Name)
+	model := cfg.model
+	if model == nil {
+		// Build a synthetic struct with string fields for each configured column.
+		keys := make([]string, 0, len(cfg.columns))
+		for k := range cfg.columns {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
 
-			// let's find the json prop
-			prop := field.Tag.Get("json")
-			if prop != "" && prop != "-" {
-				// maps the json property to the model property
-				model[prop] = fname
+		fields := make([]reflect.StructField, len(keys))
+		for i, k := range keys {
+			fieldName := "F" + strconv.Itoa(i)
+			fields[i] = reflect.StructField{
+				Name: fieldName,
+				Type: reflect.TypeOf(""),
 			}
+			fname := strings.ToLower(fieldName)
+			colMap[k] = fname
+			table[fname] = cfg.columns[k]
+		}
+		model = reflect.New(reflect.StructOf(fields)).Elem().Interface()
+	} else {
+		t := reflect.TypeOf(model)
+		if t.Kind() == reflect.Ptr {
+			t = t.Elem()
+		}
+		if t.Kind() == reflect.Struct {
+			for i := range t.NumField() {
+				field := t.Field(i)
+				if !field.IsExported() {
+					continue
+				}
+				fname := key(field.Name)
 
-			// let's find the column name
-			column := field.Tag.Get("db")
-			if column != "" && column != "-" {
-				// map the field to the table column
-				table[fname] = column
-			} else {
-				// if the db tag is empty, we exclude the field
-				exclude = append(exclude, field.Name)
+				column, _, _ := strings.Cut(field.Tag.Get("db"), ",")
+				prop, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+
+				if override, ok := cfg.columns[prop]; ok && prop != "" && prop != "-" {
+					column = override
+				} else if override, ok := cfg.columns[fname]; ok {
+					column = override
+				} else if override, ok := cfg.columns[field.Name]; ok {
+					column = override
+				}
+
+				if column != "" && column != "-" {
+					table[fname] = column
+					if prop != "" && prop != "-" {
+						colMap[prop] = fname
+					}
+				} else {
+					exclude = append(exclude, field.Name)
+				}
 			}
 		}
 	}
 
-	return []mql.Option{
+	return model, []mql.Option{
 		mql.WithPgPlaceholders(),
-		mql.WithColumnMap(model),
+		mql.WithColumnMap(colMap),
 		mql.WithTableColumnMap(table),
 		mql.WithIgnoredFields(exclude...),
-	}
+	}, nil
 }
+
+func shiftPlaceholders(s string, delta int) string {
+	if delta == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case c == '\'':
+			j := skipSingleQuoted(s, i)
+			b.WriteString(s[i:j])
+			i = j
+		case c == '"':
+			j := skipDoubleQuoted(s, i)
+			b.WriteString(s[i:j])
+			i = j
+		case c == '-' && i+1 < len(s) && s[i+1] == '-':
+			j := skipLineComment(s, i)
+			b.WriteString(s[i:j])
+			i = j
+		case c == '/' && i+1 < len(s) && s[i+1] == '*':
+			j := skipBlockComment(s, i)
+			b.WriteString(s[i:j])
+			i = j
+		case c == '$':
+			if i+1 < len(s) && isDigit(s[i+1]) {
+				j := i + 1
+				for j < len(s) && isDigit(s[j]) {
+					j++
+				}
+				n, err := strconv.Atoi(s[i+1 : j])
+				if err != nil || n <= 0 || (delta > 0 && n > math.MaxInt-delta) || n+delta <= 0 {
+					b.WriteString(s[i:j])
+				} else {
+					b.WriteByte('$')
+					b.WriteString(strconv.Itoa(n + delta))
+				}
+				i = j
+				continue
+			}
+			b.WriteByte(c)
+			i++
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+func skipSingleQuoted(s string, i int) int {
+	j := i + 1
+	for j < len(s) {
+		if s[j] == '\'' {
+			if j+1 < len(s) && s[j+1] == '\'' {
+				j += 2
+				continue
+			}
+			return j + 1
+		}
+		j++
+	}
+	return j
+}
+
+func skipDoubleQuoted(s string, i int) int {
+	j := i + 1
+	for j < len(s) {
+		if s[j] == '"' {
+			if j+1 < len(s) && s[j+1] == '"' {
+				j += 2
+				continue
+			}
+			return j + 1
+		}
+		j++
+	}
+	return j
+}
+
+func skipLineComment(s string, i int) int {
+	j := i + 2
+	for j < len(s) && s[j] != '\n' {
+		j++
+	}
+	if j < len(s) {
+		j++
+	}
+	return j
+}
+
+func skipBlockComment(s string, i int) int {
+	j := i + 2
+	depth := 1
+	for j < len(s) && depth > 0 {
+		switch {
+		case j+1 < len(s) && s[j] == '/' && s[j+1] == '*':
+			depth++
+			j += 2
+		case j+1 < len(s) && s[j] == '*' && s[j+1] == '/':
+			depth--
+			j += 2
+		default:
+			j++
+		}
+	}
+	return j
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
